@@ -20,6 +20,10 @@ const DISCOUNT_CODE_ENABLED = true;
 const DISCOUNT_CODE_STRING = 'BIN25';
 const DISCOUNT_CODE_PERCENTAGE = 25;
 
+// MINIMUM ORDER (pounds, before any discount code) = cheapest single product
+// Must match MIN_ORDER_GBP in netlify/lib/pricing.js, which is what's enforced
+const MIN_ORDER_GBP = 2;
+
 let currentStep = 1;
 let bookingData = {
   // Step 1
@@ -463,13 +467,22 @@ function validateStep2() {
 function validateStep3() {
   const totalBins = parseInt(document.getElementById('totalBins').textContent);
 
+  const binsError = document.getElementById('binsError');
+
   if (totalBins === 0) {
-    document.getElementById('binsError').style.display = 'block';
+    binsError.textContent = 'Please select at least 1 bin to proceed';
+    binsError.style.display = 'block';
     return false;
-  } else {
-    document.getElementById('binsError').style.display = 'none';
-    return true;
   }
+
+  if (bookingData.totalPrice < MIN_ORDER_GBP) {
+    binsError.textContent = 'The minimum order is \u00a3' + MIN_ORDER_GBP.toFixed(2) + '. Please add another bin to continue.';
+    binsError.style.display = 'block';
+    return false;
+  }
+
+  binsError.style.display = 'none';
+  return true;
 }
 
 function validateStep4() {
@@ -1004,7 +1017,8 @@ async function completeBooking() {
       totalBins: bookingData.totalBins,
       totalPrice: discountCodeApplied ? bookingData.discountedPrice : bookingData.totalPrice,
       discountCode: discountCodeApplied ? DISCOUNT_CODE_STRING : null,
-      collectionDay: selectedCollectionDay
+      collectionDay: selectedCollectionDay,
+      website: (document.getElementById('website') || {}).value || ''
     };
 
     // Call create-payment API
