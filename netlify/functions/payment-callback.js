@@ -1,172 +1,146 @@
 /**
  * BinKind - Payment Callback Function
  *
- * This Netlify Function handles the redirect back from GoCardless after
- * the customer has authorized their bank account.
+ * GoCardless sends the customer back here after they authorise their bank
+ * account.
  *
  * Flow:
- * 1. Complete the redirect flow to get customer and mandate IDs
- * 2. Create the payment (one-time) or subscription (recurring)
- * 3. Send confirmation emails
- * 4. Redirect to success page with booking details
+ * 1. Check the signed booking data hasn't been altered
+ * 2. Re-price the booking on the server (never trust the URL's price)
+ * 3. Complete the redirect flow to get the mandate
+ * 4. Create the payment (one-off) or subscription (every 6 weeks)
+ * 5. Send confirmation emails
+ * 6. Redirect to the success page
  */
 
 const gocardless = require('gocardless-nodejs');
 const constants = require('gocardless-nodejs/constants');
-const fetch = require('node-fetch');
+const { priceBooking } = require('../lib/pricing');
+const { decodeBooking } = require('../lib/booking-token');
+const { sendBookingEmails } = require('../lib/emails');
 
-exports.handler = async (event, context) => {
+const siteUrl = () => process.env.SITE_URL || 'https://binkind.co.uk';
+
+function redirectTo(path, params = {}) {
+  const url = new URL(path, siteUrl());
+  for (const [key, value] of Object.entries(params)) {
+    url.searchParams.append(key, value);
+  }
+  return { statusCode: 302, headers: { Location: url.toString() }, body: '' };
+}
+
+function fail(reason, logMessage) {
+  console.warn('Payment callback rejected:', logMessage || reason);
+  return redirectTo('/booking-failed.html', { error: reason });
+}
+
+exports.handler = async (event) => {
+  const params = event.queryStringParameters || {};
+  const redirectFlowId = params.redirect_flow_id;
+  const sessionToken = params.session_token;
+
+  if (!redirectFlowId || !sessionToken) {
+    return fail('Missing payment details');
+  }
+
+  // 1. The booking must be exactly what create-payment signed.
+  const signedBooking = decodeBooking(params.booking_data, sessionToken);
+  if (!signedBooking) {
+    return fail('Booking details could not be verified', 'bad or missing booking signature');
+  }
+
+  // 2. Price it again on the server. Anything under the minimum or with no
+  //    bins stops here, before a mandate is used.
+  let priced;
   try {
-    // Get query parameters
-    const params = event.queryStringParameters || {};
-    const redirectFlowId = params.redirect_flow_id;
+    priced = priceBooking(signedBooking);
+  } catch (error) {
+    return fail('Booking details could not be verified', `pricing: ${error.message}`);
+  }
 
-    if (!redirectFlowId) {
-      return {
-        statusCode: 400,
-        body: 'Missing redirect_flow_id parameter'
-      };
-    }
+  const bookingData = {
+    ...signedBooking,
+    bins: priced.bins,
+    totalBins: priced.totalBins,
+    totalPrice: priced.totalPrice,
+    discountCode: priced.discountCode
+  };
 
-    // Initialize GoCardless client
+  try {
     const environment = process.env.GOCARDLESS_ENVIRONMENT === 'Live'
       ? constants.Environments.Live
       : constants.Environments.Sandbox;
 
-    const client = gocardless(
-      process.env.GOCARDLESS_ACCESS_TOKEN,
-      environment
-    );
+    const client = gocardless(process.env.GOCARDLESS_ACCESS_TOKEN, environment);
 
-    // Complete the redirect flow
-    const completedFlow = await client.redirectFlows.complete(
-      redirectFlowId,
-      {
-        session_token: params.session_token
-      }
-    );
+    // 3. Complete the flow. GoCardless refuses if the session token doesn't
+    //    match or the flow was already completed, so each flow pays out once.
+    const completedFlow = await client.redirectFlows.complete(redirectFlowId, {
+      session_token: sessionToken
+    });
 
-    // Extract customer and mandate details
-    const customerId = completedFlow.links.customer;
     const mandateId = completedFlow.links.mandate;
 
-    // Get booking data from query params
-    // In production, retrieve this from a database using session_token
-    const bookingDataEncoded = params.booking_data;
-    let bookingData;
-
-    if (bookingDataEncoded) {
-      bookingData = JSON.parse(Buffer.from(bookingDataEncoded, 'base64').toString('utf-8'));
-    } else {
-      // Fallback: minimal data for testing
-      return {
-        statusCode: 400,
-        body: 'Missing booking data'
-      };
+    // Belt and braces: only UK Direct Debit mandates.
+    const mandate = await client.mandates.find(mandateId);
+    if (mandate.scheme !== 'bacs') {
+      await client.mandates.cancel(mandateId).catch(() => {});
+      return fail('Only UK bank accounts are accepted', `non-bacs mandate ${mandateId} (${mandate.scheme})`);
     }
 
-    // Calculate amount in pence (GoCardless requires integer pence)
-    const amountInPence = Math.round(bookingData.totalPrice * 100);
-
+    // 4. Take payment
     let paymentId = null;
     let subscriptionId = null;
+    const metadata = {
+      booking_ref: bookingData.bookingReference,
+      customer: bookingData.customerName.slice(0, 500),
+      collectionDay: bookingData.collectionDay
+    };
 
-    // Create payment or subscription based on frequency
     if (bookingData.frequency === 'every6weeks') {
-      // Create recurring subscription (every 6 weeks)
       const subscription = await client.subscriptions.create({
-        amount: amountInPence,
+        amount: priced.amountInPence,
         currency: 'GBP',
         name: 'BinKind Bin Cleaning - Every 6 Weeks',
         interval_unit: 'weekly',
         interval: 6,
-        links: {
-          mandate: mandateId
-        },
-        metadata: {
-          booking_ref: bookingData.bookingReference,
-          customer: bookingData.customerName,
-          collectionDay: bookingData.collectionDay
-        }
+        links: { mandate: mandateId },
+        metadata
       });
-
       subscriptionId = subscription.id;
-
     } else {
-      // Create one-time payment
       const payment = await client.payments.create({
-        amount: amountInPence,
+        amount: priced.amountInPence,
         currency: 'GBP',
         description: `BinKind Bin Cleaning - ${bookingData.bookingReference}`,
-        links: {
-          mandate: mandateId
-        },
-        metadata: {
-          booking_ref: bookingData.bookingReference,
-          customer: bookingData.customerName,
-          collectionDay: bookingData.collectionDay
-        }
+        links: { mandate: mandateId },
+        metadata
       });
-
       paymentId = payment.id;
     }
 
-    // Send confirmation emails
+    // 5. Emails (a failure here shouldn't undo a successful payment)
     try {
-      const emailResponse = await fetch(`${process.env.SITE_URL || 'https://binkind.co.uk'}/api/send-emails`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          bookingData: bookingData,
-          paymentId: paymentId,
-          subscriptionId: subscriptionId
-        })
-      });
-
-      if (!emailResponse.ok) {
-        console.error('Failed to send emails:', await emailResponse.text());
-        // Continue anyway - payment is successful
-      }
+      await sendBookingEmails(bookingData, { paymentId, subscriptionId });
     } catch (emailError) {
-      console.error('Error sending emails:', emailError);
-      // Continue anyway - payment is successful
+      console.error('Error sending emails:', emailError.message);
     }
 
-    // Prepare success page URL with booking details
-    const successUrl = new URL('/booking-success.html', process.env.SITE_URL || 'https://binkind.co.uk');
-    successUrl.searchParams.append('ref', bookingData.bookingReference);
-    successUrl.searchParams.append('name', bookingData.customerName);
-    successUrl.searchParams.append('email', bookingData.email);
-    successUrl.searchParams.append('date', bookingData.collectionDay);
-    successUrl.searchParams.append('bins', bookingData.totalBins);
-    successUrl.searchParams.append('total', bookingData.totalPrice);
-    successUrl.searchParams.append('frequency', bookingData.frequency);
-    successUrl.searchParams.append('payment_type', bookingData.frequency === 'every6weeks' ? 'subscription' : 'one-time');
-
-    // Redirect to success page
-    return {
-      statusCode: 302,
-      headers: {
-        'Location': successUrl.toString()
-      },
-      body: ''
-    };
-
+    // 6. Success page
+    return redirectTo('/booking-success.html', {
+      ref: bookingData.bookingReference,
+      name: bookingData.customerName,
+      email: bookingData.email,
+      date: bookingData.collectionDay,
+      bins: bookingData.totalBins,
+      total: bookingData.totalPrice,
+      frequency: bookingData.frequency,
+      payment_type: bookingData.frequency === 'every6weeks' ? 'subscription' : 'one-time'
+    });
   } catch (error) {
-    console.error('Error in payment callback:', error);
-
-    // Redirect to failure page
-    const failureUrl = new URL('/booking-failed.html', process.env.SITE_URL || 'https://binkind.co.uk');
-    failureUrl.searchParams.append('error', error.message || 'Payment processing failed');
-
-    return {
-      statusCode: 302,
-      headers: {
-        'Location': failureUrl.toString()
-      },
-      body: ''
-    };
+    // Log the GoCardless reason only, not the whole HTTP object
+    const gcErrors = error.response?.body?.error?.errors;
+    console.error('Error in payment callback:', error.message, gcErrors ? JSON.stringify(gcErrors) : '');
+    return redirectTo('/booking-failed.html', { error: 'Payment processing failed' });
   }
 };
