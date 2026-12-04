@@ -997,6 +997,17 @@ async function completeBooking() {
 
   saveStepData(4);
 
+  // Cloudflare Turnstile token (the "are you human" check above the button)
+  const turnstileToken = (window.turnstile && typeof window.turnstile.getResponse === 'function')
+    ? window.turnstile.getResponse()
+    : '';
+  const turnstileError = document.getElementById('turnstileError');
+  if (!turnstileToken) {
+    if (turnstileError) turnstileError.classList.add('visible');
+    return;
+  }
+  if (turnstileError) turnstileError.classList.remove('visible');
+
   // Show loading state
   const completeButton = document.querySelector('[onclick="completeBooking()"]');
   const originalButtonText = completeButton.innerHTML;
@@ -1018,7 +1029,8 @@ async function completeBooking() {
       totalPrice: discountCodeApplied ? bookingData.discountedPrice : bookingData.totalPrice,
       discountCode: discountCodeApplied ? DISCOUNT_CODE_STRING : null,
       collectionDay: selectedCollectionDay,
-      website: (document.getElementById('website') || {}).value || ''
+      website: (document.getElementById('website') || {}).value || '',
+      turnstileToken: turnstileToken
     };
 
     // Call create-payment API
@@ -1031,7 +1043,11 @@ async function completeBooking() {
     });
 
     if (!response.ok) {
-      const errorData = await response.json();
+      if (response.status === 429) {
+        throw new Error('Too many attempts. Please wait a minute and try again.');
+      }
+      let errorData = {};
+      try { errorData = await response.json(); } catch (e) {}
       throw new Error(errorData.error || 'Failed to create payment');
     }
 
@@ -1050,6 +1066,11 @@ async function completeBooking() {
     // Reset button
     completeButton.disabled = false;
     completeButton.innerHTML = originalButtonText;
+
+    // Each security token works once, so get a fresh one for the next try
+    if (window.turnstile && typeof window.turnstile.reset === 'function') {
+      window.turnstile.reset();
+    }
 
     // Show error message
     alert('Payment Error: ' + error.message + '\n\nPlease try again or contact us at 07494 250556 if the problem persists.');
