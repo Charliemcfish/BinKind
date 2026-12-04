@@ -17,6 +17,9 @@
     <!-- FontAwesome -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
 
+    <!-- Cloudflare Turnstile (human check on the payment step) -->
+    <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+
     <!-- Favicon -->
     <link rel="icon" type="image/png" href="assets/BinKind Icon Black + Green.png">
 </head>
@@ -507,6 +510,12 @@
                     <div class="form-error" id="termsError">You must agree to the terms and conditions</div>
                 </div>
 
+                <!-- Human check (Cloudflare Turnstile). Usually ticks itself. -->
+                <div class="form-group" style="margin-top: 1.5rem;">
+                    <div class="cf-turnstile" id="turnstileWidget" data-sitekey="0x4AAAAAAGffXuFq0DkooIV7" data-action="booking" data-theme="light"></div>
+                    <div class="form-error" id="turnstileError">Please complete the security check above</div>
+                </div>
+
                 <div class="form-navigation">
                     <button type="button" class="btn btn-secondary" onclick="previousStep()">← Previous</button>
                     <button type="button" class="btn btn-primary" onclick="completeBooking()">
@@ -615,6 +624,6 @@
     </footer>
 
     <!-- JavaScript -->
-    <script src="js/main.js?v=20261203"></script>
+    <script src="js/main.js?v=20261204"></script>
 </body>
 </html>
