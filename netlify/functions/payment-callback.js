@@ -119,6 +119,9 @@ exports.handler = async (event) => {
       paymentId = payment.id;
     }
 
+    const ip = (event.headers || {})['x-nf-client-connection-ip'] || '';
+    console.log('Booking paid:', bookingData.bookingReference, `£${priced.totalPrice.toFixed(2)}`, bookingData.frequency, JSON.stringify(priced.bins), paymentId || subscriptionId, ip);
+
     // 5. Emails (a failure here shouldn't undo a successful payment)
     try {
       await sendBookingEmails(bookingData, { paymentId, subscriptionId });
