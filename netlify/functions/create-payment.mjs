@@ -33,7 +33,11 @@ const { priceBooking, PricingError } = pricing;
 const { encodeBooking } = bookingToken;
 const { verifyHuman } = turnstile;
 
+// Netlify only applies rateLimit when the function has its own path. This also
+// means the old /.netlify/functions/create-payment URL no longer exists, so the
+// only way in is /api/create-payment (what the booking page uses).
 export const config = {
+  path: '/api/create-payment',
   rateLimit: {
     windowLimit: 5,
     windowSize: 60,
